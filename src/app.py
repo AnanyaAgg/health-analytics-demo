@@ -1,11 +1,15 @@
 """
-Health Analytics Demo — interactive EDA of (synthetic) wearable + CGM data.
+Health Analytics Demo — individual + care-provider views on a synthetic,
+US-representative 500-patient cohort. 100% synthetic data.
 
-100% synthetic data. Built to mirror a real personal-health analytics project
-without exposing anyone's data. Run with:  streamlit run src/app.py
+Run:  streamlit run src/app.py
 """
 
 from __future__ import annotations
+
+import io
+import zipfile
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -13,381 +17,282 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from synth_data import METRICS, build_daily_metrics, dataset_summary, load_cgm
+from cohort_gen import (
+    AGE_BANDS, RACE_DIST, REGION_DIST, SEX_DIST, URBANICITY_DIST,
+    TARGET_DIABETES, TARGET_HYPERTENSION, TARGET_OBESITY, TARGET_PREDIABETES,
+    TARGET_SMOKING, make_daily, make_patients, public_patients,
+)
+from synth_data import load_cgm
 
-st.set_page_config(page_title="Health Analytics Demo", page_icon="❤️", layout="wide")
-
-MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-
-
-@st.cache_data(show_spinner="Generating synthetic data…")
-def get_data():
-    dm = build_daily_metrics()
-    return dm, dataset_summary(dm)
-
-
-@st.cache_data(show_spinner=False)
-def get_cgm():
-    return load_cgm()
+st.set_page_config(page_title="Health Analytics Demo", page_icon="🩺", layout="wide")
+ROOT = Path(__file__).resolve().parent.parent
+N_PATIENTS = 500
+TIER_COLORS = {"Low": "#2ca02c", "Moderate": "#f5c518", "High": "#e03b3b"}
 
 
-dm, summary = get_data()
-cgm = get_cgm()
+@st.cache_data(show_spinner="Generating synthetic cohort…")
+def get_cohort():
+    patients = make_patients(N_PATIENTS)
+    pub = public_patients(patients)
+    daily = make_daily(patients)
+    pagg = daily.groupby("patient_id").agg(
+        mean_rhr=("resting_hr", "mean"), mean_steps=("steps", "mean"),
+        mean_glucose=("avg_glucose", "mean"), mean_sleep=("sleep_hours", "mean"),
+        mean_eff=("sleep_efficiency", "mean")).reset_index()
+    pagg = pub.merge(pagg, on="patient_id")
+    return pub, daily, pagg
 
-AVAILABLE = {k: v for k, v in METRICS.items()
-             if k in dm.columns and dm[k].notna().sum() > 30}
+
+@st.cache_data(show_spinner="Packaging download…")
+def build_zip_bytes():
+    patients, daily, _ = get_cohort()
+    combined = daily.merge(patients, on="patient_id", how="left")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("patients.csv", patients.to_csv(index=False))
+        z.writestr("daily_metrics.csv", daily.to_csv(index=False))
+        z.writestr("cohort_combined.csv", combined.to_csv(index=False))
+        for doc in ["CONSIDERATIONS.md", "DATA_DICTIONARY.md"]:
+            if (ROOT / doc).exists():
+                z.writestr(doc, (ROOT / doc).read_text())
+    return buf.getvalue()
 
 
-def metric_picker(key: str, default: str = "resting_hr"):
-    keys = list(AVAILABLE)
-    idx = keys.index(default) if default in keys else 0
-    choice = st.selectbox(
-        "Metric", keys, index=idx,
-        format_func=lambda k: f"{AVAILABLE[k]['label']} ({AVAILABLE[k]['unit']})",
-        key=key,
-    )
-    return choice, AVAILABLE[choice]
-
+patients, daily, pagg = get_cohort()
 
 # ---- Sidebar --------------------------------------------------------------
-st.sidebar.title("❤️ Health Analytics")
-page = st.sidebar.radio(
-    "View",
-    [
-        "Overview",
-        "Q1 · Heart rate over time",
-        "Q2 · Seasonal patterns",
-        "Q3 · Health trajectory phases",
-        "Q4 · Stability vs. fluctuation",
-        "🩸 CGM (glucose)",
-    ],
-)
-st.sidebar.caption(
-    f"{summary['date_min']:%b %Y} – {summary['date_max']:%b %Y}  ·  "
-    f"{summary['total_records']:,} records"
-)
-st.sidebar.info("🧪 **Demo** — all data is synthetic. No real person's data.")
+st.sidebar.title("🩺 Health Analytics")
+role = st.sidebar.radio("View as",
+                        ["🩺 Care provider", "🧑 Individual patient", "ℹ️ About & data"])
+st.sidebar.caption(f"{len(patients):,} synthetic patients · "
+                   f"{len(daily):,} daily records · 2025")
+st.sidebar.info("🧪 **Demo** — 100% synthetic, US-representative. No real people.")
 
 
 # ===========================================================================
-# OVERVIEW
+# CARE PROVIDER
 # ===========================================================================
-if page == "Overview":
-    st.title("Health Analytics — interactive demo")
-    st.info(
-        "🧪 This is a **public demo built entirely on synthetic data.** It mirrors "
-        "a real personal-health analytics project (4 years of wearable metrics + a "
-        "continuous glucose monitor report) so the analysis is realistic — but no "
-        "real person's data is shown."
-    )
-    st.write(
-        "Four (simulated) years of health data — heart rate, steps, sleep, activity, "
-        "glucose, and more. Use the sidebar to explore each question."
-    )
+if role == "🩺 Care provider":
+    st.title("Care-provider view — population analytics")
+    t1, t2, t3, t4 = st.tabs(
+        ["👥 Cohort overview", "📊 Population health",
+         "⚠️ Risk stratification", "🔗 Correlations & confounding"])
 
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Total records", f"{summary['total_records']:,}")
-    c2.metric("Record types", len(summary["type_counts"]))
-    span_days = (summary["date_max"] - summary["date_min"]).days
-    c3.metric("Time span", f"{span_days / 365:.1f} years")
+    # -- Cohort overview --
+    with t1:
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Patients", f"{len(patients):,}")
+        c2.metric("Daily records", f"{len(daily):,}")
+        c3.metric("Median age", f"{patients['age'].median():.0f} yrs")
+        c4.metric("Obesity rate", f"{(patients['bmi'] >= 30).mean():.0%}")
+        st.caption("Demographics are quota-allocated to US Census / ACS targets "
+                   "(see **About & data → methodology**).")
 
-    st.subheader("Records by type")
-    counts = pd.DataFrame(summary["type_counts"].items(), columns=["type", "records"])
-    fig = px.bar(counts, x="records", y="type", orientation="h")
-    fig.update_layout(yaxis=dict(autorange="reversed"), height=450)
-    st.plotly_chart(fig, use_container_width=True)
+        a, b = st.columns(2)
+        with a:
+            fig = px.histogram(patients, x="age", nbins=24, title="Age distribution")
+            fig.update_layout(height=320)
+            st.plotly_chart(fig, use_container_width=True)
+            fig = px.pie(patients, names="sex", title="Sex", hole=0.45)
+            fig.update_layout(height=320)
+            st.plotly_chart(fig, use_container_width=True)
+        with b:
+            rc = patients["race_ethnicity"].value_counts().reset_index()
+            rc.columns = ["race_ethnicity", "n"]
+            fig = px.bar(rc, x="n", y="race_ethnicity", orientation="h",
+                         title="Race / ethnicity")
+            fig.update_layout(height=320, yaxis=dict(autorange="reversed"))
+            st.plotly_chart(fig, use_container_width=True)
+            reg = patients["region"].value_counts().reset_index()
+            reg.columns = ["region", "n"]
+            fig = px.bar(reg, x="region", y="n", title="Region",
+                         color="region")
+            fig.update_layout(height=320, showlegend=False)
+            st.plotly_chart(fig, use_container_width=True)
 
-
-# ===========================================================================
-# Q1 · HEART RATE OVER TIME
-# ===========================================================================
-elif page == "Q1 · Heart rate over time":
-    st.title("Q1 · How has resting heart rate changed over 4 years?")
-    st.caption(
-        "Resting-HR proxy = the daily minimum heart rate from the wearable. "
-        "A downward trend generally signals improving fitness."
-    )
-
-    df = dm.dropna(subset=["resting_hr"]).copy()
-    window = st.slider("Rolling-average window (days)", 7, 90, 30, step=7)
-    df["rolling"] = df["resting_hr"].rolling(window, min_periods=1).mean()
-
-    fig = go.Figure()
-    fig.add_scatter(x=df["day"], y=df["resting_hr"], mode="markers",
-                    name="Daily resting HR", marker=dict(size=3, opacity=0.35))
-    fig.add_scatter(x=df["day"], y=df["rolling"], mode="lines",
-                    name=f"{window}-day average", line=dict(width=3))
-    fig.update_layout(height=500, yaxis_title="Heart rate (bpm)", xaxis_title=None,
-                      legend=dict(orientation="h", y=1.02, yanchor="bottom"))
-    st.plotly_chart(fig, use_container_width=True)
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Average resting HR", f"{df['resting_hr'].mean():.0f} bpm")
-    first_yr = df[df["day"] < df["day"].min() + pd.Timedelta(days=365)]
-    last_yr = df[df["day"] > df["day"].max() - pd.Timedelta(days=365)]
-    delta = last_yr["resting_hr"].mean() - first_yr["resting_hr"].mean()
-    c2.metric("First-year avg", f"{first_yr['resting_hr'].mean():.0f} bpm")
-    c3.metric("Latest-year avg", f"{last_yr['resting_hr'].mean():.0f} bpm",
-              delta=f"{delta:+.0f} bpm", delta_color="inverse")
-    st.caption(f"Based on {len(df):,} days with valid resting-HR readings.")
-
-
-# ===========================================================================
-# Q2 · SEASONAL PATTERNS
-# ===========================================================================
-elif page == "Q2 · Seasonal patterns":
-    st.title("Q2 · Are there seasonal patterns across the year?")
-    st.caption("Averages the chosen metric by calendar month (pooled across "
-               "all years) to reveal recurring seasonal cycles.")
-
-    col, meta = metric_picker("q2_metric", default="steps")
-    df = dm.dropna(subset=[col]).copy()
-    df["month"] = df["day"].dt.month
-    df["year"] = df["day"].dt.year
-
-    monthly = df.groupby("month")[col].agg(["mean", "std", "count"]).reindex(range(1, 13))
-    fig = go.Figure()
-    fig.add_bar(x=MONTHS, y=monthly["mean"],
-                error_y=dict(type="data", array=monthly["std"], visible=True),
-                name=meta["label"])
-    fig.update_layout(height=430, yaxis_title=f"{meta['label']} ({meta['unit']})",
-                      title="Average by month (all years pooled)")
-    st.plotly_chart(fig, use_container_width=True)
-
-    pivot = df.pivot_table(index="year", columns="month", values=col, aggfunc="mean")
-    pivot = pivot.reindex(columns=range(1, 13))
-    heat = px.imshow(pivot, x=MONTHS, y=pivot.index.astype(str),
-                     color_continuous_scale="Viridis", aspect="auto",
-                     labels=dict(color=meta["unit"]))
-    heat.update_layout(height=380, title="Month × year detail")
-    st.plotly_chart(heat, use_container_width=True)
-
-    hi, lo = monthly["mean"].idxmax(), monthly["mean"].idxmin()
-    st.info(f"**Highest** on average in **{MONTHS[hi-1]}** "
-            f"({monthly['mean'][hi]:.0f} {meta['unit']}), **lowest** in "
-            f"**{MONTHS[lo-1]}** ({monthly['mean'][lo]:.0f} {meta['unit']}).")
-
-
-# ===========================================================================
-# Q3 · HEALTH TRAJECTORY PHASES
-# ===========================================================================
-elif page == "Q3 · Health trajectory phases":
-    st.title("Q3 · What phases exist in the health trajectory?")
-    st.caption("Smooths the metric over time and shades stretches where it is "
-               "improving, declining, or holding steady.")
-
-    col, meta = metric_picker("q3_metric", default="resting_hr")
-    df = dm.dropna(subset=[col]).copy().set_index("day")
-
-    smooth_win = st.slider("Smoothing window (days)", 14, 120, 45, step=7)
-    s = df[col].resample("D").mean().interpolate(limit=14)
-    smooth = s.rolling(smooth_win, min_periods=smooth_win // 2, center=True).mean()
-
-    change = smooth.diff(smooth_win)
-    thresh = 0.25 * smooth.std()
-    raw = np.where(change > thresh, 1, np.where(change < -thresh, -1, 0))
-    if not meta["higher_is_better"]:
-        raw = -raw
-    phase = pd.Series(raw, index=smooth.index)
-
-    fig = go.Figure()
-    fig.add_scatter(x=s.index, y=s.values, mode="markers",
-                    name="Daily", marker=dict(size=3, opacity=0.25))
-    fig.add_scatter(x=smooth.index, y=smooth.values, mode="lines",
-                    name=f"{smooth_win}-day trend", line=dict(width=3, color="#111"))
-    colors = {1: "rgba(0,170,90,0.12)", -1: "rgba(220,60,60,0.12)"}
-    grp = (phase != phase.shift()).cumsum()
-    for _, run in phase.groupby(grp):
-        v = run.iloc[0]
-        if v == 0 or pd.isna(v):
-            continue
-        fig.add_vrect(x0=run.index[0], x1=run.index[-1],
-                      fillcolor=colors[v], line_width=0, layer="below")
-    fig.update_layout(height=520, yaxis_title=f"{meta['label']} ({meta['unit']})",
-                      legend=dict(orientation="h", y=1.02, yanchor="bottom"))
-    st.plotly_chart(fig, use_container_width=True)
-    st.markdown("🟩 **green = improving**  ·  🟥 **red = declining**  ·  "
-                "unshaded = steady  *(direction accounts for whether higher or "
-                "lower is healthier for this metric)*")
-
-    counts = phase.value_counts(normalize=True)
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Improving", f"{counts.get(1, 0):.0%} of days")
-    c2.metric("Steady", f"{counts.get(0, 0):.0%} of days")
-    c3.metric("Declining", f"{counts.get(-1, 0):.0%} of days")
-
-
-# ===========================================================================
-# Q4 · STABILITY VS. FLUCTUATION
-# ===========================================================================
-elif page == "Q4 · Stability vs. fluctuation":
-    st.title("Q4 · Which markers are most stable vs. most variable?")
-    st.caption("Ranks metrics by coefficient of variation (CV = std ÷ mean), a "
-               "scale-free measure of spread. Lower = steadier.")
-
-    rows = []
-    for k, meta in AVAILABLE.items():
-        s = dm[k].dropna()
-        if len(s) < 30 or s.mean() == 0:
-            continue
-        rows.append({"metric": meta["label"], "cv": s.std() / s.mean(),
-                     "mean": s.mean(), "unit": meta["unit"], "n": len(s)})
-    rank = pd.DataFrame(rows).sort_values("cv")
-
-    fig = px.bar(rank, x="cv", y="metric", orientation="h", color="cv",
-                 color_continuous_scale="RdYlGn_r",
-                 labels={"cv": "Coefficient of variation"})
-    fig.update_layout(height=430, yaxis=dict(autorange="reversed"),
-                      coloraxis_showscale=False)
-    st.plotly_chart(fig, use_container_width=True)
-
-    c1, c2 = st.columns(2)
-    c1.metric("Most stable", rank.iloc[0]["metric"], f"CV {rank.iloc[0]['cv']:.2f}")
-    c2.metric("Most variable", rank.iloc[-1]["metric"], f"CV {rank.iloc[-1]['cv']:.2f}")
-    st.dataframe(
-        rank.assign(cv=rank["cv"].round(3), mean=rank["mean"].round(1))
-            .rename(columns={"cv": "CV", "mean": "avg", "n": "days"}),
-        hide_index=True, use_container_width=True)
-
-
-# ===========================================================================
-# CGM (GLUCOSE)
-# ===========================================================================
-elif page == "🩸 CGM (glucose)":
-    st.title("🩸 Continuous glucose monitor — 14-day report")
-    s = cgm["summary"]
-    tir = cgm["time_in_range"]
-    lo, hi = cgm["targets"]["low"], cgm["targets"]["high"]
-    tir_target = tir["Target (70-180)"]
-    below = tir["Very Low (<54)"] + tir["Low (54-69)"]
-    above = tir["High (181-250)"] + tir["Very High (>250)"]
-    st.caption(f"{cgm['device']} · {cgm['period']['start']} → {cgm['period']['end']} "
-               f"({cgm['period']['days']} days). AGP-style read-out. "
-               "Synthetic data — not medical advice.")
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Average glucose", f"{s['avg_glucose']} mg/dL")
-    c2.metric("GMI (est. A1C)", f"{s['gmi_pct']}%", help="Goal ≤7.0%")
-    c3.metric("Time in range", f"{tir_target}%", help="70–180 mg/dL · goal >70%")
-    c4.metric("Variability (CV)", f"{s['cv_pct']}%", help="Lower = steadier · goal ≤36%")
-
-    # --- Time in Range bar ---
-    st.subheader("Time in ranges")
-    tir_colors = {"Very Low (<54)": "#7e1e9c", "Low (54-69)": "#e03b3b",
-                  "Target (70-180)": "#2ca02c", "High (181-250)": "#f5c518",
-                  "Very High (>250)": "#e8830c"}
-    fig = go.Figure()
-    for band, pct in tir.items():
-        fig.add_bar(x=[pct], y=["Time in range"], orientation="h", name=band,
-                    marker_color=tir_colors[band],
-                    text=f"{band}: {pct}%" if pct > 0 else "",
-                    textposition="inside", insidetextanchor="middle")
-    fig.update_layout(barmode="stack", height=180, xaxis_title="% of readings",
-                      xaxis=dict(range=[0, 100]), showlegend=True,
-                      legend=dict(orientation="h", y=-0.4))
-    st.plotly_chart(fig, use_container_width=True)
-    control = "excellent" if tir_target >= 90 else "good" if tir_target >= 70 else "below goal"
-    low_txt = "no lows" if below == 0 else f"only {below}% mild lows"
-    st.success(f"**{tir_target}% in target** with {low_txt} — {control} control. "
-               f"{above}% mildly high.")
-
-    # --- GMI gauge ---
-    st.subheader("GMI — estimated A1C vs. management goal")
-    gfig = go.Figure(go.Indicator(
-        mode="gauge+number", value=s["gmi_pct"], number={"suffix": "%"},
-        gauge={"axis": {"range": [5, 9]}, "bar": {"color": "#1f6feb"},
-               "steps": [{"range": [5, 6.5], "color": "rgba(0,170,90,0.35)"},
-                         {"range": [6.5, 7], "color": "rgba(245,197,24,0.45)"},
-                         {"range": [7, 9], "color": "rgba(232,59,59,0.35)"}],
-               "threshold": {"line": {"color": "black", "width": 3},
-                             "thickness": 0.85, "value": 7}}))
-    gfig.update_layout(height=280, margin=dict(t=10, b=10))
-    st.plotly_chart(gfig, use_container_width=True)
-    zone = ("green (well within goal)" if s["gmi_pct"] <= 6.5
-            else "amber (near goal)" if s["gmi_pct"] <= 7 else "red (above goal)")
-    st.caption(f"GMI estimates lab A1C from average glucose. The black line is the "
-               f"**≤7% management goal**. The value **{s['gmi_pct']}%** sits in the "
-               f"{zone} zone.")
-
-    # --- Diurnal pattern ---
-    st.subheader("Typical day — average glucose by time")
-    dd = cgm["diurnal_df"].copy()
-    dd_wrap = pd.concat([dd, dd.iloc[[0]].assign(hour=24)], ignore_index=True)
-    fig = go.Figure()
-    fig.add_hrect(y0=lo, y1=hi, fillcolor="rgba(0,170,90,0.10)", line_width=0,
-                  annotation_text="target 70–180", annotation_position="top left")
-    fig.add_scatter(x=dd_wrap["hour"], y=dd_wrap["avg"], mode="lines+markers",
-                    line=dict(width=3, color="#1f6feb"), name="Avg glucose")
-    peak = dd.loc[dd["avg"].idxmax()]
-    trough = dd.loc[dd["avg"].idxmin()]
-    fig.update_layout(height=430, yaxis_title="Glucose (mg/dL)",
-                      xaxis=dict(title="Hour of day", tickmode="array",
-                                 tickvals=[0, 4, 8, 12, 16, 20, 24],
-                                 ticktext=["12am", "4am", "8am", "12pm", "4pm", "8pm", "12am"]))
-    st.plotly_chart(fig, use_container_width=True)
-    st.info(f"Glucose is **lowest overnight** (~{trough['avg']:.0f} at "
-            f"{int(trough['hour'])}:00) and **peaks in the afternoon** "
-            f"(~{peak['avg']:.0f} at {int(peak['hour'])}:00) — a classic post-meal "
-            "rise. The average curve stays inside the target band.")
-
-    # --- 14-day daily trend ---
-    st.subheader("Daily average over the 14 days")
-    daily = cgm["daily_df"]
-    fig = go.Figure()
-    fig.add_hrect(y0=lo, y1=hi, fillcolor="rgba(0,170,90,0.10)", line_width=0)
-    fig.add_scatter(x=daily["date"], y=daily["avg"], mode="lines+markers",
-                    line=dict(width=3, color="#1f6feb"), name="Daily avg")
-    fig.update_layout(height=400, yaxis_title="Glucose (mg/dL)", xaxis_title=None)
-    st.plotly_chart(fig, use_container_width=True)
-    trend = daily["avg"].iloc[-1] - daily["avg"].iloc[0]
-    st.info(f"Daily average moved from **{daily['avg'].iloc[0]:.0f} → "
-            f"{daily['avg'].iloc[-1]:.0f} mg/dL** over two weeks ({trend:+.0f}), "
-            f"with a high of {daily['avg'].max():.0f} on "
-            f"{daily.loc[daily['avg'].idxmax(), 'date']:%b %-d}.")
-
-    with st.expander("Sensor engagement (scans per day)"):
-        fig = px.bar(daily, x="date", y="scans")
-        fig.update_layout(height=300, yaxis_title="Scans / views", xaxis_title=None)
+    # -- Population health --
+    with t2:
+        st.subheader("Condition prevalence vs. US targets")
+        prev = pd.DataFrame({
+            "Condition": ["Obesity", "Diabetes", "Prediabetes", "Hypertension", "Smoking"],
+            "Cohort": [(patients["bmi"] >= 30).mean(), patients["diabetes"].mean(),
+                       patients["prediabetes"].mean(), patients["hypertension"].mean(),
+                       patients["smoker"].mean()],
+            "US target": [TARGET_OBESITY, TARGET_DIABETES, TARGET_PREDIABETES,
+                          TARGET_HYPERTENSION, TARGET_SMOKING]})
+        m = prev.melt("Condition", var_name="series", value_name="rate")
+        fig = px.bar(m, x="Condition", y="rate", color="series", barmode="group",
+                     text_auto=".0%")
+        fig.update_layout(height=380, yaxis_tickformat=".0%",
+                          legend=dict(orientation="h", y=1.02, yanchor="bottom"))
         st.plotly_chart(fig, use_container_width=True)
-        st.caption(f"Averaged {s['avg_scans_per_day']} checks/day; sensor active "
-                   f"{s['time_cgm_active_pct']}% of the time. Scans reflect how "
-                   "often the user *looked* — the sensor records continuously.")
 
-    # --- Goals scorecard ---
-    st.subheader("Measured against clinical goals")
-    goals = [
-        {"Metric": "Time in range (70–180)", "Value": f"{tir_target}%", "Goal": ">70%", "met": tir_target > 70},
-        {"Metric": "Time low (<70)", "Value": f"{below}%", "Goal": "<4%", "met": below < 4},
-        {"Metric": "Time high (>180)", "Value": f"{above}%", "Goal": "<25%", "met": above < 25},
-        {"Metric": "Variability (CV)", "Value": f"{s['cv_pct']}%", "Goal": "≤36%", "met": s["cv_pct"] <= 36},
-        {"Metric": "GMI (est. A1C)", "Value": f"{s['gmi_pct']}%", "Goal": "≤7%", "met": s["gmi_pct"] <= 7},
-    ]
-    score = pd.DataFrame(goals)
-    score["Status"] = score["met"].map({True: "✅ Met", False: "⚠️ Off goal"})
-    met_count = int(score["met"].sum())
-    st.dataframe(score.drop(columns="met"), hide_index=True, use_container_width=True)
-    st.caption(f"**{met_count} of {len(goals)} clinical targets met.**")
+        st.subheader("Distribution of key metrics across patients")
+        metric = st.selectbox("Metric", ["mean_rhr", "mean_glucose", "mean_steps",
+                                          "mean_sleep", "bmi"],
+                              format_func=lambda k: {
+                                  "mean_rhr": "Avg resting HR (bpm)",
+                                  "mean_glucose": "Avg glucose (mg/dL)",
+                                  "mean_steps": "Avg daily steps",
+                                  "mean_sleep": "Avg sleep (hrs)",
+                                  "bmi": "BMI"}[k])
+        strat = st.radio("Split by", ["none", "sex", "region", "smoker"],
+                         horizontal=True)
+        fig = px.histogram(pagg, x=metric, nbins=40,
+                           color=None if strat == "none" else strat,
+                           barmode="overlay", opacity=0.75)
+        fig.update_layout(height=360)
+        st.plotly_chart(fig, use_container_width=True)
 
-    # --- Interpretation ---
-    st.subheader("📋 Summary — what this data suggests")
-    safety = ("**zero low-glucose events**" if s["low_glucose_events"] == 0
-              else f"**{s['low_glucose_events']} brief low-glucose event(s)**")
-    st.markdown(f"""
-Over these **14 days**, the picture is one of **well-managed glucose**:
+    # -- Risk stratification --
+    with t3:
+        st.subheader("Risk tiers")
+        st.caption("Composite score (0–100) from BMI, diabetes, prediabetes, "
+                   "hypertension, smoking, resting HR, activity, age. Illustrative.")
+        colf1, colf2 = st.columns(2)
+        sex_f = colf1.multiselect("Filter: sex", sorted(patients["sex"].unique()))
+        reg_f = colf2.multiselect("Filter: region", sorted(patients["region"].unique()))
+        view = patients.copy()
+        if sex_f:
+            view = view[view["sex"].isin(sex_f)]
+        if reg_f:
+            view = view[view["region"].isin(reg_f)]
 
-- **Overall control.** Average glucose **{s['avg_glucose']} mg/dL**, estimated A1C
-  (GMI) **{s['gmi_pct']}%** — {'inside' if s['gmi_pct'] <= 7 else 'above'} the ≤7%
-  management goal; met **{met_count} of {len(goals)}** standard targets.
-- **Safety.** **{tir_target}% time in range** with {safety} — lows are the more
-  dangerous direction, so this is reassuring.
-- **Stability.** Variability (CV **{s['cv_pct']}%**) is {'under' if s['cv_pct'] <= 36 else 'over'}
-  the 36% threshold — glucose is {'steady' if s['cv_pct'] <= 36 else 'swingy'}.
-- **Pattern to watch.** Glucose peaks (**~{dd['avg'].max():.0f} mg/dL**) in the
-  afternoon — a post-meal rise worth looking at if flattening it is a goal.
+        tier_counts = (view["risk_tier"].value_counts()
+                       .reindex(["Low", "Moderate", "High"]).fillna(0).reset_index())
+        tier_counts.columns = ["tier", "n"]
+        a, b = st.columns([1, 1])
+        with a:
+            fig = px.bar(tier_counts, x="tier", y="n", color="tier",
+                         color_discrete_map=TIER_COLORS, title=f"{len(view)} patients")
+            fig.update_layout(height=340, showlegend=False)
+            st.plotly_chart(fig, use_container_width=True)
+        with b:
+            fig = px.histogram(view, x="risk_score", nbins=30, title="Risk score spread")
+            fig.update_layout(height=340)
+            st.plotly_chart(fig, use_container_width=True)
 
-**Bottom line:** a well-controlled two-week snapshot; the main opportunity is the
-afternoon peak.
-""")
-    st.warning("⚠️ Synthetic data, shown for demonstration. This is **not medical "
-               "advice or a diagnosis.**", icon="⚠️")
+        st.subheader("Highest-risk patients")
+        cols = ["patient_id", "age", "sex", "bmi", "diabetes", "hypertension",
+                "smoker", "resting_hr_baseline", "avg_glucose_baseline",
+                "risk_score", "risk_tier"]
+        st.dataframe(view.sort_values("risk_score", ascending=False)[cols].head(25),
+                     hide_index=True, use_container_width=True)
+
+    # -- Correlations & confounding --
+    with t4:
+        st.subheader("Relationships between drivers (patient-level)")
+        st.caption("Each dot = one patient (year-averaged). A teaching example of "
+                   "**confounding** lives here.")
+        x = st.selectbox("X", ["mean_steps", "bmi", "age", "mean_glucose"], index=0)
+        y = st.selectbox("Y", ["mean_glucose", "mean_rhr", "bmi"], index=0)
+        color_by = st.selectbox("Color by (try BMI)", ["bmi", "none", "diabetes", "sex"])
+        fig = px.scatter(pagg, x=x, y=y,
+                         color=None if color_by == "none" else color_by,
+                         color_continuous_scale="Turbo", opacity=0.8,
+                         trendline="ols", trendline_scope="overall")
+        fig.update_layout(height=460)
+        st.plotly_chart(fig, use_container_width=True)
+        r = pagg[x].corr(pagg[y])
+        st.info(f"Correlation between **{x}** and **{y}**: **{r:+.2f}**.")
+        if {x, y} == {"mean_steps", "mean_glucose"}:
+            st.warning(
+                "⚠️ **Confounding demo:** steps and glucose look negatively related, "
+                "but color the dots by **BMI** — higher-BMI patients cluster at "
+                "low-steps/high-glucose. BMI drives *both*, so the raw steps→glucose "
+                "association overstates a direct effect. This is exactly the "
+                "correlation-vs-causation trap to control for.")
+
+        st.subheader("Correlation matrix")
+        cm = pagg[["age", "bmi", "mean_rhr", "mean_steps", "mean_glucose",
+                   "mean_sleep"]].corr().round(2)
+        fig = px.imshow(cm, text_auto=True, color_continuous_scale="RdBu_r",
+                        zmin=-1, zmax=1, aspect="auto")
+        fig.update_layout(height=420)
+        st.plotly_chart(fig, use_container_width=True)
+
+
+# ===========================================================================
+# INDIVIDUAL PATIENT
+# ===========================================================================
+elif role == "🧑 Individual patient":
+    st.title("Individual patient view")
+    pid = st.selectbox("Select patient", patients["patient_id"],
+                       index=int(patients["risk_score"].idxmax()))  # start on a high-risk one
+    p = patients[patients["patient_id"] == pid].iloc[0]
+    pdaily = daily[daily["patient_id"] == pid].sort_values("date")
+
+    tier = p["risk_tier"]
+    st.markdown(f"### {pid} · {p['age']} yr · {p['sex']} · {p['race_ethnicity']}")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("BMI", f"{p['bmi']:.1f}")
+    c2.metric("Resting HR", f"{p['resting_hr_baseline']:.0f} bpm")
+    c3.metric("Avg glucose", f"{p['avg_glucose_baseline']:.0f} mg/dL")
+    c4.metric("Risk tier", tier)
+    conds = [c for c in ["diabetes", "prediabetes", "hypertension", "smoker"] if p[c]]
+    c5.metric("Flags", ", ".join(conds) if conds else "none")
+
+    t1, t2, t3 = st.tabs(["📈 Trends", "😴 Sleep", "🩸 CGM example"])
+    with t1:
+        metric = st.selectbox("Metric", ["resting_hr", "steps", "avg_glucose",
+                                         "active_calories", "distance_km"])
+        win = st.slider("Rolling avg (days)", 7, 60, 21, step=7)
+        d = pdaily.dropna(subset=[metric]).copy()
+        d["roll"] = d[metric].rolling(win, min_periods=1).mean()
+        fig = go.Figure()
+        fig.add_scatter(x=d["date"], y=d[metric], mode="markers",
+                        marker=dict(size=3, opacity=0.3), name="daily")
+        fig.add_scatter(x=d["date"], y=d["roll"], mode="lines",
+                        line=dict(width=3), name=f"{win}-day avg")
+        fig.update_layout(height=420, yaxis_title=metric,
+                          legend=dict(orientation="h", y=1.02, yanchor="bottom"))
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption(f"Health trend on record: **{p['health_trend']}** · "
+                   f"device wear rate **{p['device_wear_rate']:.0%}**.")
+    with t2:
+        d = pdaily.dropna(subset=["sleep_hours"])
+        fig = go.Figure()
+        fig.add_scatter(x=d["date"], y=d["sleep_hours"], mode="lines",
+                        name="sleep hrs", line=dict(width=1.5))
+        fig.add_scatter(x=d["date"],
+                        y=d["sleep_hours"].rolling(14, min_periods=1).mean(),
+                        mode="lines", name="14-day avg", line=dict(width=3))
+        fig.update_layout(height=380, yaxis_title="Sleep (hours)")
+        st.plotly_chart(fig, use_container_width=True)
+        e = pdaily.dropna(subset=["sleep_efficiency"])
+        st.metric("Avg sleep efficiency", f"{e['sleep_efficiency'].mean():.0f}%")
+    with t3:
+        st.caption("Illustrative 14-day CGM (AGP-style) — separate synthetic sample.")
+        cgm = load_cgm()
+        s = cgm["summary"]
+        cc1, cc2, cc3 = st.columns(3)
+        cc1.metric("Avg glucose", f"{s['avg_glucose']} mg/dL")
+        cc2.metric("GMI (est A1C)", f"{s['gmi_pct']}%")
+        cc3.metric("Time in range", f"{cgm['time_in_range']['Target (70-180)']}%")
+        dd = cgm["diurnal_df"]
+        fig = go.Figure()
+        fig.add_hrect(y0=70, y1=180, fillcolor="rgba(0,170,90,0.10)", line_width=0)
+        fig.add_scatter(x=dd["hour"], y=dd["avg"], mode="lines+markers",
+                        line=dict(width=3, color="#1f6feb"))
+        fig.update_layout(height=340, yaxis_title="Glucose (mg/dL)",
+                          xaxis_title="Hour of day")
+        st.plotly_chart(fig, use_container_width=True)
+
+
+# ===========================================================================
+# ABOUT & DATA
+# ===========================================================================
+else:
+    st.title("About & data")
+    st.download_button(
+        "⬇️ Download full synthetic cohort (ZIP)",
+        data=build_zip_bytes(), file_name="synthetic_cohort_500.zip",
+        mime="application/zip", type="primary")
+    st.caption("Contains patients.csv, daily_metrics.csv, cohort_combined.csv, "
+               "and the methodology + data-dictionary docs.")
+    st.divider()
+    doc = ROOT / "CONSIDERATIONS.md"
+    if doc.exists():
+        st.markdown(doc.read_text())
+    else:
+        st.info("CONSIDERATIONS.md not found.")
