@@ -15,9 +15,11 @@ PHI exposure, and safe to share and deploy publicly.
 ## 2. What it is
 - **500 fictional adults**, each with **~1 year (2025) of daily** wearable-style
   metrics (~142,000 patient-day rows).
-- Same **data types/attributes** as the source personal-health dataset: resting
-  heart rate, steps, active calories, distance, sleep (duration, efficiency,
-  deep, REM), and average glucose, plus demographics and clinical flags.
+- Same **data types/attributes** as the source personal-health dataset (the
+  4-year wearable file): resting heart rate, steps, active calories, distance,
+  and sleep (duration, efficiency, deep, REM) — plus demographics, synthetic
+  contact identifiers, and health-status flags.
+- **No glucose / CGM data** and **no real individuals** are included.
 - **Fully deterministic** (fixed random seed) → reproducible and auditable.
 
 ## 3. Demographic representativeness (US adults, 18+)
@@ -34,35 +36,40 @@ the cohort matches national distributions up to rounding. Targets used:
 | **Minimum age** | 18 (adults only) | Design requirement |
 
 ## 4. Health-status calibration (CDC / NHANES-style prevalence)
-Conditions are assigned by **logistic models whose probability rises with age,
-BMI, and smoking**, with intercepts tuned so cohort prevalence matches national
-estimates:
+Non-glucose conditions are assigned so cohort prevalence matches national
+estimates; BMI is drawn to hit the obesity target:
 
 | Condition | Cohort | US estimate (basis) |
 |---|---|---|
 | Obesity (BMI ≥ 30) | ~45% | ~42% (CDC/NHANES) |
-| Diabetes (dx + undx) | ~15% | ~15% (CDC) |
-| Prediabetes | ~38% | ~35-38% (CDC) |
-| Hypertension | ~48% | ~45-48% (AHA) |
+| Hypertension | ~45% | ~45-48% (AHA) |
 | Current smoking | ~12% | ~12% (CDC) |
 
 ## 5. Built-in relationships (so analysis has something real to find)
 Health is **intentionally correlated with demographics**, not random:
-- **BMI ↔ resting HR ≈ +0.66** — higher BMI, higher resting heart rate.
-- **BMI ↔ average glucose ≈ +0.39** — BMI drives glycemic status *and* level.
-- **Steps ↔ glucose ≈ −0.36** — more active patients have lower glucose…
-- …**but BMI confounds that link.** Fitter people both move more *and* weigh
-  less. This is a deliberate, teachable **confounding** example — a strong,
-  honest way to demonstrate correlation-vs-causation to stakeholders.
+- **BMI ↔ resting HR ≈ +0.65** — higher BMI, higher resting heart rate.
+- **Steps ↔ resting HR ≈ −0.9** — more active patients have lower resting HR…
+- …**but BMI / fitness confounds that link.** Fitter people both move more *and*
+  weigh less. This is a deliberate, teachable **confounding** example — an honest
+  way to demonstrate correlation-vs-causation to stakeholders.
 - **Longitudinal structure:** seasonality (more activity in summer), weekly
   patterns (lower on weekends), and per-patient improving/stable/declining
   trends.
+
+## 5a. Attention (risk) score
+A transparent composite 0–100 score per patient from BMI, hypertension, smoking,
+resting heart rate, activity level, and age — used only to **rank and bucket**
+patients (High / Moderate / Low) for triage. It is an illustrative
+prioritisation aid, **not** a validated clinical risk model.
 
 ## 6. Realistic imperfections
 - **Missing data** is modelled explicitly: each patient has a *device wear rate*
   (35-99% of days), and individual metrics drop out at metric-specific rates —
   so the data looks like real wearable feeds, not a perfect grid.
 - Values are clipped to **physiological ranges**.
+- **Contact identifiers (name, email, ZIP, phone) are fully fabricated** and
+  match no real person; emails use the reserved `example.com` domain. ZIP codes
+  are region-consistent but random.
 
 ## 7. Limitations — state these plainly
 - **Not real patients; not real evidence.** The embedded correlations are

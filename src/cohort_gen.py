@@ -45,6 +45,22 @@ TARGET_SMOKING = 0.12        # current smokers (~11.5%)
 
 DATE_START, DATE_END = "2025-01-01", "2025-12-31"   # one year of daily data
 
+# ---- Name / contact pools (synthetic identifiers) -------------------------
+FIRST_F = ["Maria", "Aisha", "Emily", "Sofia", "Grace", "Priya", "Nina", "Leah",
+           "Chloe", "Fatima", "Hana", "Zoe", "Rosa", "Amara", "Yuki", "Elena"]
+FIRST_M = ["James", "Mohammed", "Liam", "Diego", "Noah", "Arjun", "Omar", "Ethan",
+           "Wei", "Andre", "Luis", "Kofi", "Hiro", "Marcus", "Ravi", "Sam"]
+FIRST_N = ["Alex", "Jordan", "Taylor", "Sam", "Riley", "Casey", "Jamie", "Avery"]
+LAST = ["Smith", "Johnson", "Garcia", "Nguyen", "Patel", "Kim", "Okafor", "Rossi",
+        "Ali", "Chen", "Lopez", "Williams", "Ahmed", "Silva", "Cohen", "Ivanov",
+        "Diallo", "Tanaka", "Reyes", "Brown"]
+REGION_ZIP = {
+    "Northeast": ["010", "021", "100", "112", "191"],
+    "Midwest": ["481", "531", "553", "606", "631"],
+    "South": ["302", "331", "372", "750", "770"],
+    "West": ["802", "900", "941", "970", "981"],
+}
+
 
 def _logistic(x):
     return 1.0 / (1.0 + np.exp(-x))
@@ -98,31 +114,18 @@ def make_patients(n: int, seed: int = 2026) -> pd.DataFrame:
                    - 0.02 * np.abs(age - 45) + rng.normal(0, 0.3, n))
     smoker = rng.random(n) < _logistic(smoke_logit)
 
-    # --- Conditions, calibrated to US prevalence, correlated w/ age & BMI ---
-    diab_p = _logistic(-2.9 + 0.045 * (age - 40) + 0.10 * (bmi - 25) + 0.5 * smoker)
-    diabetes = rng.random(n) < diab_p
-
-    pre_p = _logistic(-0.40 + 0.03 * (age - 40) + 0.06 * (bmi - 25))
-    prediabetes = (~diabetes) & (rng.random(n) < pre_p)
-
+    # --- Conditions (non-glucose), calibrated to US prevalence ---
     htn_p = _logistic(-0.75 + 0.05 * (age - 40) + 0.05 * (bmi - 25) + 0.3 * smoker)
     hypertension = rng.random(n) < htn_p
-
-    # Glucose baseline (mg/dL avg): set by glycemic status, nudged up by BMI so
-    # BMI is a genuine driver (and thus a confounder of the steps↔glucose link)
-    glucose_base = np.where(
-        diabetes, rng.normal(150, 22, n),
-        np.where(prediabetes, rng.normal(113, 8, n), rng.normal(92, 7, n)))
-    glucose_base = np.clip(glucose_base + 0.6 * (bmi - 28.8), 70, 260)
 
     # Resting HR baseline: BMI/age up, fitness down, female slightly up
     rhr_base = np.clip(
         61 + 0.45 * (bmi - 25) + 0.08 * (age - 40) + 2 * (sex == "Female")
-        + 3 * smoker + 4 * diabetes - 6 * fitness + rng.normal(0, 2, n), 42, 98)
+        + 3 * smoker - 6 * fitness + rng.normal(0, 2, n), 42, 98)
 
     steps_base = np.clip(
         8200 + 3000 * fitness - 230 * (bmi - 25) - 35 * (age - 40)
-        - 1200 * diabetes + rng.normal(0, 600, n), 1500, 20000)
+        + rng.normal(0, 600, n), 1500, 20000)
 
     sleep_base = np.clip(7.0 + 0.3 * fitness - 0.2 * (bmi >= 30)
                          - 0.15 * smoker + rng.normal(0, 0.35, n), 4.5, 9.0)
@@ -131,23 +134,32 @@ def make_patients(n: int, seed: int = 2026) -> pd.DataFrame:
     wear = np.clip(rng.normal(0.78, 0.14, n), 0.35, 0.99)
     trend = rng.choice(["improving", "stable", "declining"], size=n, p=[0.25, 0.5, 0.25])
 
-    # Composite risk score (0-100) for provider stratification
-    risk = (25 * (bmi >= 30) + 20 * diabetes + 12 * prediabetes
-            + 18 * hypertension + 10 * smoker
-            + np.clip((rhr_base - 60) * 0.6, 0, 15)
-            + np.clip((40 - steps_base / 250), 0, 12) + 0.15 * np.maximum(age - 45, 0))
+    # Composite attention score (0-100) for provider stratification (no glucose)
+    risk = (30 * (bmi >= 30) + 26 * hypertension + 16 * smoker
+            + np.clip((rhr_base - 60) * 0.9, 0, 22)
+            + np.clip((40 - steps_base / 250), 0, 16) + 0.2 * np.maximum(age - 45, 0))
     risk = np.clip(risk, 0, 100)
-    tier = np.where(risk >= 55, "High", np.where(risk >= 30, "Moderate", "Low"))
+    tier = np.where(risk >= 65, "High", np.where(risk >= 38, "Moderate", "Low"))
+
+    # Synthetic identifiers (names / email / zip / phone)
+    names, emails, zips, phones = [], [], [], []
+    for i in range(n):
+        pool = FIRST_F if sex[i] == "Female" else FIRST_M if sex[i] == "Male" else FIRST_N
+        first = pool[rng.integers(len(pool))]
+        last = LAST[rng.integers(len(LAST))]
+        names.append(f"{first} {last}")
+        emails.append(f"{first.lower()}.{last.lower()}{i+1:04d}@example.com")
+        zips.append(REGION_ZIP[region[i]][rng.integers(5)] + f"{rng.integers(0, 100):02d}")
+        phones.append(f"(555) {rng.integers(200, 1000):03d}-{rng.integers(0, 10000):04d}")
 
     return pd.DataFrame({
         "patient_id": [f"P{i+1:04d}" for i in range(n)],
+        "name": names, "email": emails, "zip": zips, "phone": phones,
         "age": age, "sex": sex, "race_ethnicity": race, "region": region,
         "urbanicity": urbanicity,
         "height_cm": height.round(1), "weight_kg": weight.round(1), "bmi": bmi.round(1),
-        "smoker": smoker, "diabetes": diabetes, "prediabetes": prediabetes,
-        "hypertension": hypertension,
+        "smoker": smoker, "hypertension": hypertension,
         "resting_hr_baseline": rhr_base.round(1),
-        "avg_glucose_baseline": glucose_base.round(1),
         "steps_baseline": steps_base.round(0).astype(int),
         "device_wear_rate": wear.round(2), "health_trend": trend,
         "risk_score": risk.round(1), "risk_tier": tier,
@@ -183,10 +195,6 @@ def make_daily(patients: pd.DataFrame, seed: int = 7) -> pd.DataFrame:
         eff = np.clip(p["_eff_base"] + 2 * season + rng.normal(0, 3.5, n), 60, 100)
         deep = np.clip(sleep_h * (0.20 - (p["_bmi"] - 24) * 0.004) + rng.normal(0, 0.2, n), 0.1, None)
         rem = np.clip(sleep_h * 0.22 + rng.normal(0, 0.22, n), 0.1, None)
-        glucose = np.clip(
-            p["avg_glucose_baseline"]
-            - (steps - p["steps_baseline"]) / p["steps_baseline"] * 4.0
-            + sign * 5.0 * tf + rng.normal(0, 5.0, n), 65, 280)
 
         df = pd.DataFrame({
             "patient_id": p["patient_id"], "date": dates,
@@ -194,16 +202,37 @@ def make_daily(patients: pd.DataFrame, seed: int = 7) -> pd.DataFrame:
             "active_calories": active_cal.round(0).astype(int),
             "distance_km": distance.round(2), "sleep_hours": sleep_h.round(2),
             "sleep_efficiency": eff.round(0), "deep_sleep_hours": deep.round(2),
-            "rem_sleep_hours": rem.round(2), "avg_glucose": glucose.round(0),
+            "rem_sleep_hours": rem.round(2),
         })
         df = df[rng.random(n) < p["device_wear_rate"]]        # wear-rate gaps
         for col, frac in [("resting_hr", 0.10), ("sleep_hours", 0.08),
                           ("sleep_efficiency", 0.10), ("deep_sleep_hours", 0.10),
-                          ("rem_sleep_hours", 0.10), ("avg_glucose", 0.15)]:
+                          ("rem_sleep_hours", 0.10)]:
             df.loc[rng.random(len(df)) < frac, col] = np.nan
         frames.append(df)
 
     return pd.concat(frames, ignore_index=True)
+
+
+def action_items(row: pd.Series) -> list[str]:
+    """Top care recommendations for a patient, most severe first (illustrative)."""
+    items = []
+    if row["hypertension"]:
+        items.append(("Confirm blood pressure; consider hypertension follow-up", 4))
+    if row["smoker"]:
+        items.append(("Offer smoking-cessation counseling", 4))
+    if row["bmi"] >= 30:
+        items.append((f"Weight management support (BMI {row['bmi']:.0f})", 3))
+    if row["resting_hr_baseline"] >= 80:
+        items.append(("Elevated resting heart rate — cardiovascular check", 3))
+    if row["steps_baseline"] < 5000:
+        items.append(("Low activity — set a gradual daily-steps goal", 2))
+    if row["bmi"] < 18.5:
+        items.append(("Underweight — nutritional assessment", 2))
+    if not items:
+        items.append(("No flags — routine preventive care", 1))
+    items.sort(key=lambda x: -x[1])
+    return [t for t, _ in items[:3]]
 
 
 def public_patients(patients: pd.DataFrame) -> pd.DataFrame:
